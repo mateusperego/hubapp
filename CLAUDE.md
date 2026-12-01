@@ -30,8 +30,10 @@ HubApp is a PHP backend API serving as a multi-purpose hub for business applicat
 │   ├── Helpers/      # EnvHelper, RequestHelper, ResponseHelper
 │   ├── Relay/        # Protocolo do relay (docs/relay-protocol.md)
 │   └── Services/     # Regra de negócio (DANFE, imagens, backups, JSON, LetsSign)
+├── database/
+│   └── migrations/   # DDL do Postgres (só o EL AI usa banco); idempotentes, nunca editar as aplicadas
 ├── storage/          # Runtime: imagens, PDFs, JSON, logs. Não versionado; volume persistente
-├── docs/             # relay-protocol.md
+├── docs/             # relay-protocol.md, elai-tokens.md
 └── vendor/           # Dependências — versionadas de propósito, o deploy é por git pull
 ```
 
@@ -92,6 +94,21 @@ copiar o arquivo para `storage/logos/`, sem precisar de versão nova do app:
 - A rota é aberta (como `/public/images`) e responde com `ETag`; o app manda
   `If-None-Match` e recebe 304 quando nada mudou. 404 faz o app apagar a cópia local e
   voltar para o ícone (o app não embute mais logo de empresa).
+
+### Tokens do EL AI (`/public/elai/...`) — único uso de banco
+
+O EL AI do ERP Administrador consulta aqui o saldo mensal de tokens da empresa (CNPJ do
+local logado) e registra cada uso; o HelpDesk interno define o limite e liga/desliga a IA.
+Contrato completo em `docs/elai-tokens.md`.
+
+- **Postgres** do Jelastic via `HubApp\Database\Postgres` (PDO `pdo_pgsql`, fuso
+  `America/Sao_Paulo`), credenciais `ELAI_PG_*`. O resto do hub continua sem banco.
+- Tabelas em `database/migrations/001_elai_tokens.sql`: `elai_empresa`, `elai_uso`
+  (histórico, idempotente por `uuid`), `elai_consumo_mes` (agregado, mesma transação) e
+  `elai_empresa_log` (auditoria do HelpDesk).
+- Autenticação `Authorization: Bearer`: `ELAI_APP_TOKEN` (embutido no Administrador) nas
+  rotas do app; `ELAI_ADMIN_TOKEN` (só HelpDesk) nas rotas `/admin/` e também nas do app.
+- `ELAI_LIMITE_PADRAO`: limite dado à empresa no primeiro uso (vazio = sem limite).
 
 ### Namespace
 - All classes use the `HubApp\` namespace (PSR-4 autoloading via Composer)

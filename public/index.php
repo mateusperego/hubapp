@@ -63,6 +63,7 @@ use HubApp\Controllers\LetsSignController;
 use HubApp\Controllers\ImageController;
 use HubApp\Controllers\BackupController;
 use HubApp\Controllers\LogoController;
+use HubApp\Controllers\ElaiTokensController;
 use FastRoute\RouteCollector;
 
 $dispatcher = FastRoute\simpleDispatcher(function (RouteCollector $r) {
@@ -200,6 +201,62 @@ $dispatcher = FastRoute\simpleDispatcher(function (RouteCollector $r) {
         'GET',
         '/public/logos/{cnpj}',
         [LogoController::class, 'serve']
+    );
+
+    /* =======================
+     * EL AI - TOKENS
+     *
+     * Saldo mensal de tokens por empresa (CNPJ) do EL AI do Administrador,
+     * guardado no Postgres (docs/elai-tokens.md). Rotas do app com
+     * ELAI_APP_TOKEN; rotas admin (HelpDesk) só com ELAI_ADMIN_TOKEN.
+     * As rotas estáticas de admin vêm antes: {cnpj} não casa com "admin".
+     * ======================= */
+    $r->addRoute(
+        'GET',
+        '/public/elai/admin/empresas',
+        [ElaiTokensController::class, 'adminEmpresas']
+    );
+
+    $r->addRoute(
+        'GET',
+        '/public/elai/admin/empresas/{cnpj:[0-9A-Za-z]{14}}',
+        [ElaiTokensController::class, 'adminDetalhe']
+    );
+
+    $r->addRoute(
+        'PUT',
+        '/public/elai/admin/empresas/{cnpj:[0-9A-Za-z]{14}}',
+        [ElaiTokensController::class, 'adminSalvar']
+    );
+
+    $r->addRoute(
+        'GET',
+        '/public/elai/admin/empresas/{cnpj:[0-9A-Za-z]{14}}/historico',
+        [ElaiTokensController::class, 'adminHistorico']
+    );
+
+    $r->addRoute(
+        'GET',
+        '/public/elai/admin/empresas/{cnpj:[0-9A-Za-z]{14}}/meses',
+        [ElaiTokensController::class, 'adminMeses']
+    );
+
+    $r->addRoute(
+        'GET',
+        '/public/elai/{cnpj:[0-9A-Za-z]{14}}/cota',
+        [ElaiTokensController::class, 'cota']
+    );
+
+    $r->addRoute(
+        'POST',
+        '/public/elai/{cnpj:[0-9A-Za-z]{14}}/uso',
+        [ElaiTokensController::class, 'uso']
+    );
+
+    $r->addRoute(
+        'GET',
+        '/public/elai/{cnpj:[0-9A-Za-z]{14}}/consumo',
+        [ElaiTokensController::class, 'consumo']
     );
 
     /* =======================
