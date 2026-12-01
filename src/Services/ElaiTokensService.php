@@ -196,7 +196,7 @@ class ElaiTokensService
         $atual = $comp === self::competenciaAtual();
 
         $st = $db->prepare(
-            "SELECT e.cnpj, e.nome, e.cliente_id, e.ia_ativa, e.limite_mensal,
+            "SELECT e.cnpj, e.nome, e.cliente_id, e.ia_ativa, e.limite_mensal, e.plano,
                     to_char(e.ultimo_uso_em, 'YYYY-MM-DD HH24:MI:SS') AS ultimo_uso_em,
                     c.cnpj AS tem_mes, c.limite AS limite_mes, COALESCE(c.total, 0) AS total,
                     COALESCE(c.usos, 0) AS usos,
@@ -220,6 +220,7 @@ class ElaiTokensService
                 'nome' => (string) $l['nome'],
                 'clienteId' => $l['cliente_id'] === null ? null : (int) $l['cliente_id'],
                 'iaAtiva' => self::bool($l['ia_ativa']),
+                'plano' => $l['plano'],
                 'limite' => $limite,
                 'usado' => $total,
                 'usos' => (int) $l['usos'],
@@ -231,7 +232,9 @@ class ElaiTokensService
         }
 
         // limitePadrao: o que uma empresa ainda sem registro recebe no 1o uso.
-        return ['mes' => substr($comp, 0, 7), 'limitePadrao' => self::limitePadrao(), 'empresas' => $lista];
+        // planos: o combo "Plano" do HelpDesk (o financeiro escolhe, nao digita milhoes).
+        return ['mes' => substr($comp, 0, 7), 'limitePadrao' => self::limitePadrao(),
+                'planos' => self::planos($db), 'empresas' => $lista];
     }
 
     /** Cabeçalho, cards, consumo por tipo e por usuário de uma empresa. */
@@ -318,6 +321,7 @@ class ElaiTokensService
             'cnpj' => $cnpj,
             'nome' => (string) $empresa['nome'],
             'clienteId' => $empresa['cliente_id'],
+            'plano' => $empresa['plano'],
             'iaAtiva' => $empresa['ia_ativa'],
             'limiteMensal' => $empresa['limite_mensal'],
             'alteradoPor' => $empresa['alterado_por'],
@@ -468,6 +472,12 @@ class ElaiTokensService
             }
             $limite = (int) $limite;
         }
+        // plano: codigo de elai_plano (o limite sai dele e limiteMensal e ignorado)
+        // ou null/ausente = personalizado (vale limiteMensal, inclusive null = sem limite).
+        $plano = $dados['plano'] ?? null;
+        if ($plano !== null && (!is_string($plano) || trim($plano) === '')) {
+            throw new InvalidArgumentException('plano inválido (código do plano ou null)');
+        }
         // null e '' viram false no filter_var: um HelpDesk com bug desligaria a IA.
         $bruto = $dados['iaAtiva'];
         if ($bruto === null || is_array($bruto) || (is_string($bruto) && trim($bruto) === '')) {
@@ -484,6 +494,16 @@ class ElaiTokensService
         $nome = self::corta(trim((string) ($dados['nome'] ?? '')), 120);
 
         $db = Postgres::pdo();
+        if ($plano !== null) {
+            $st = $db->prepare('SELECT tokens_mes FROM elai_plano WHERE codigo = :p AND ativo');
+            $st->execute([':p' => trim($plano)]);
+            $tok = $st->fetchColumn();
+            if ($tok === false) {
+                throw new InvalidArgumentException('Plano não encontrado ou inativo: ' . $plano);
+            }
+            $plano = trim($plano);
+            $limite = (int) $tok;
+        }
         $db->beginTransaction();
         try {
             $st = $db->prepare(
@@ -497,11 +517,12 @@ class ElaiTokensService
             $st->bindValue(':l', self::limitePadrao(), self::limitePadrao() === null ? PDO::PARAM_NULL : PDO::PARAM_INT);
             $st->execute();
 
-            $st = $db->prepare('SELECT ia_ativa, limite_mensal FROM elai_empresa WHERE cnpj = :c FOR UPDATE');
+            $st = $db->prepare('SELECT ia_ativa, limite_mensal, plano FROM elai_empresa WHERE cnpj = :c FOR UPDATE');
             $st->execute([':c' => $cnpj]);
             $antes = $st->fetch();
             $ativaAntes = self::bool($antes['ia_ativa']);
             $limiteAntes = $antes['limite_mensal'] === null ? null : (int) $antes['limite_mensal'];
+            $planoAntes = $antes['plano'];
 
             $log = $db->prepare(
                 'INSERT INTO elai_empresa_log (cnpj, campo, valor_anterior, valor_novo, usuario)
@@ -514,6 +535,13 @@ class ElaiTokensService
                     ':n' => $limite === null ? 'sem limite' : (string) $limite,
                 ]);
             }
+            if ($planoAntes !== $plano) {
+                $log->execute([
+                    ':c' => $cnpj, ':campo' => 'plano', ':u' => $usuario,
+                    ':a' => $planoAntes === null ? 'personalizado' : (string) $planoAntes,
+                    ':n' => $plano === null ? 'personalizado' : (string) $plano,
+                ]);
+            }
             if ($ativaAntes !== $ativa) {
                 $log->execute([
                     ':c' => $cnpj, ':campo' => 'ia_ativa', ':u' => $usuario,
@@ -524,13 +552,14 @@ class ElaiTokensService
 
             $st = $db->prepare(
                 'UPDATE elai_empresa
-                    SET ia_ativa = :a, limite_mensal = :l, alterado_por = :u, alterado_em = now(),
+                    SET ia_ativa = :a, limite_mensal = :l, plano = :pl, alterado_por = :u, alterado_em = now(),
                         cliente_id = COALESCE(:cli, cliente_id),
                         nome = COALESCE(:n, nome)
                   WHERE cnpj = :c'
             );
             $st->bindValue(':a', $ativa, PDO::PARAM_BOOL);
             $st->bindValue(':l', $limite, $limite === null ? PDO::PARAM_NULL : PDO::PARAM_INT);
+            $st->bindValue(':pl', $plano, $plano === null ? PDO::PARAM_NULL : PDO::PARAM_STR);
             $st->bindValue(':u', $usuario);
             $st->bindValue(':cli', $clienteId, $clienteId === null ? PDO::PARAM_NULL : PDO::PARAM_INT);
             $st->bindValue(':n', $nome !== '' ? $nome : null);
@@ -779,7 +808,7 @@ class ElaiTokensService
     private static function empresa(PDO $db, string $cnpj, bool $padraoSeFaltar = true): ?array
     {
         $st = $db->prepare(
-            "SELECT cnpj, nome, cliente_id, ia_ativa, limite_mensal, alterado_por,
+            "SELECT cnpj, nome, cliente_id, ia_ativa, limite_mensal, plano, alterado_por,
                     to_char(alterado_em, 'YYYY-MM-DD HH24:MI:SS') AS alterado_em
                FROM elai_empresa WHERE cnpj = :c"
         );
@@ -790,7 +819,7 @@ class ElaiTokensService
                 return null;
             }
             return [
-                'cnpj' => $cnpj, 'nome' => '', 'cliente_id' => null, 'ia_ativa' => false,
+                'cnpj' => $cnpj, 'nome' => '', 'cliente_id' => null, 'ia_ativa' => false, 'plano' => null,
                 'limite_mensal' => self::limitePadrao(), 'alterado_por' => null, 'alterado_em' => null,
             ];
         }
@@ -845,6 +874,16 @@ class ElaiTokensService
     }
 
     /** ELAI_LIMITE_PADRAO das Variables do nó; vazio = sem limite. */
+    /** Planos ativos para o combo do HelpDesk, na ordem definida. */
+    private static function planos(PDO $db): array
+    {
+        $lista = [];
+        foreach ($db->query('SELECT codigo, nome, tokens_mes FROM elai_plano WHERE ativo ORDER BY ordem, nome') as $l) {
+            $lista[] = ['codigo' => $l['codigo'], 'nome' => $l['nome'], 'tokensMes' => (int) $l['tokens_mes']];
+        }
+        return $lista;
+    }
+
     private static function limitePadrao(): ?int
     {
         $v = EnvHelper::get('ELAI_LIMITE_PADRAO');

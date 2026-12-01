@@ -73,16 +73,21 @@ Cota + `diasRestantes`, `voce {tokens, usos}`, `outros {tokens}`,
 
 | Rota | Retorno |
 |---|---|
-| `GET /public/elai/admin/empresas?mes=YYYY-MM` | `limitePadrao` (`ELAI_LIMITE_PADRAO`, o que uma empresa nova recebe ao ser registrada) e `empresas [{cnpj, nome, clienteId, iaAtiva, limite, usado, usos, percentual, situacao, ultimoUsoEm, esgotouEm}]` |
+| `GET /public/elai/admin/empresas?mes=YYYY-MM` | `limitePadrao` (`ELAI_LIMITE_PADRAO`, o que uma empresa nova recebe ao ser registrada), `planos [{codigo, nome, tokensMes}]` (ativos, na ordem) e `empresas [{cnpj, nome, clienteId, iaAtiva, plano, limite, usado, usos, percentual, situacao, ultimoUsoEm, esgotouEm}]` |
 | `GET /public/elai/admin/empresas/{cnpj}?mes=` | cabeçalho, `limite/usado/restante/percentual/situacao/renovaEm/esgotouEm`, `porTipo[4]`, `porUsuario[]`, `usuariosNoMes`, `ritmo {mediaDia, dias, acabaEm, mesEncerrado}`, `ultimoUso`, `alteradoPor/alteradoEm` |
 | `GET .../{cnpj}/historico?mes=&funcionario=&tipo=&busca=&pagina=` | `total`, `pagina`, `porPagina` (200), `itens[]` com pergunta, resposta, SQL e tokens detalhados |
 | `GET .../{cnpj}/meses` | `meses [{mes, limite, usado, usos, percentual, esgotouEm}]` (12) |
-| `PUT .../{cnpj}` | corpo `{"limiteMensal": 2000000 \| null, "iaAtiva": true, "clienteId": 1234, "nome": "...", "usuario": "PEDRO"}`; devolve o detalhe |
+| `PUT .../{cnpj}` | corpo `{"plano": "basico" \| null, "limiteMensal": 2000000 \| null, "iaAtiva": true, "clienteId": 1234, "nome": "...", "usuario": "PEDRO"}`; devolve o detalhe (com `plano`) |
 
 O `PUT` cria a empresa (desligada, como no 1º acesso; o próprio PUT aplica a chave pedida e registra no log)
 se o EL AI dela ainda não chamou o hub (permite liberar antes do 1º acesso), grava cada
 mudança em `elai_empresa_log` e aplica o limite novo ao mês corrente. `iaAtiva` é obrigatório e precisa ser
 booleano: `null` ou `""` dá 400 (antes desligava a IA).
+
+**Planos** (`elai_plano`, migration `003_elai_planos.sql`; nome e tokens, sem preço): com `plano` no `PUT` o limite
+sai do plano e `limiteMensal` é ignorado; `plano` null ou ausente = personalizado (vale `limiteMensal`, null = sem
+limite). A troca de plano vai para `elai_empresa_log` (campo `plano`). Mudar os tokens de um plano: ver o comentário
+da migration (as empresas do plano precisam do `UPDATE` junto).
 
 Mês passado na lista e no detalhe: vale o limite gravado na linha daquele mês em `elai_consumo_mes`, inclusive
 `NULL` (estava sem limite). Só um mês sem linha (sem uso) mostra o limite atual da empresa.
