@@ -108,7 +108,9 @@ Contrato completo em `docs/elai-tokens.md`.
   `elai_empresa_log` (auditoria do HelpDesk).
 - Autenticação `Authorization: Bearer`: `ELAI_APP_TOKEN` (embutido no Administrador) nas
   rotas do app; `ELAI_ADMIN_TOKEN` (só HelpDesk) nas rotas `/admin/` e também nas do app.
-- `ELAI_LIMITE_PADRAO`: limite dado à empresa no primeiro uso (vazio = sem limite).
+- `ELAI_LIMITE_PADRAO`: limite dado à empresa quando ela é registrada (vazio = sem limite).
+- Empresa nova (1o `GET /cota`) entra com a IA **desligada**; a EL Sistemas libera no HelpDesk
+  (migration `002_elai_empresa_desligada.sql`).
 
 ### Namespace
 - All classes use the `HubApp\` namespace (PSR-4 autoloading via Composer)

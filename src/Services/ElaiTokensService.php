@@ -51,10 +51,15 @@ class ElaiTokensService
      * Cliente (EL AI)
      * ===================================================================== */
 
-    /** Situação do saldo do mês atual, para travar ou liberar a IA. */
-    public static function cota(string $cnpj): array
+    /**
+     * Situação do saldo do mês atual, para travar ou liberar a IA.
+     * Empresa que o hub ainda não conhece é REGISTRADA aqui com a IA
+     * DESLIGADA: aparece no HelpDesk e só usa o EL AI depois de liberada lá.
+     */
+    public static function cota(string $cnpj, string $nome = ''): array
     {
         $db = Postgres::pdo();
+        self::registrarEmpresa($db, $cnpj, $nome);
         $empresa = self::empresa($db, $cnpj);
         $comp = self::competenciaAtual();
 
@@ -365,15 +370,15 @@ class ElaiTokensService
             $par[':t'] = $tipo;
         }
         if ($busca !== null && trim($busca) !== '') {
-            $where .= " AND pergunta ILIKE :b ESCAPE '\\'";
-            $par[':b'] = '%' . addcslashes(trim($busca), '%_\\') . '%';
+            $where .= " AND pergunta ILIKE :b ESCAPE '!'";
+            $par[':b'] = '%' . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], trim($busca)) . '%';
         }
 
         $st = $db->prepare("SELECT COUNT(*) FROM elai_uso WHERE $where");
         $st->execute($par);
         $total = (int) $st->fetchColumn();
 
-        $pagina = max(1, $pagina);
+        $pagina = min(max(1, $pagina), 100000);
         $st = $db->prepare(
             "SELECT id, to_char(data_hora, 'YYYY-MM-DD HH24:MI:SS') AS data_hora, funcionario, usuario,
                     tipo, origem, pergunta, resposta, sql, intencao, tokens_entrada, tokens_saida,
@@ -473,7 +478,9 @@ class ElaiTokensService
             throw new InvalidArgumentException('iaAtiva inválido');
         }
         $usuario = self::corta((string) ($dados['usuario'] ?? ''), 60);
-        $clienteId = isset($dados['clienteId']) && is_numeric($dados['clienteId']) ? (int) $dados['clienteId'] : null;
+        $clienteId = isset($dados['clienteId']) && is_numeric($dados['clienteId'])
+            && (int) $dados['clienteId'] > 0 && (int) $dados['clienteId'] <= self::MAX_INT32
+            ? (int) $dados['clienteId'] : null;
         $nome = self::corta(trim((string) ($dados['nome'] ?? '')), 120);
 
         $db = Postgres::pdo();
@@ -481,7 +488,7 @@ class ElaiTokensService
         try {
             $st = $db->prepare(
                 'INSERT INTO elai_empresa (cnpj, nome, cliente_id, ia_ativa, limite_mensal)
-                 VALUES (:c, :n, :cli, true, :l)
+                 VALUES (:c, :n, :cli, false, :l)
                  ON CONFLICT (cnpj) DO NOTHING'
             );
             $st->bindValue(':c', $cnpj);
@@ -597,7 +604,8 @@ class ElaiTokensService
             return is_numeric($v) && (int) $v >= 0 && (int) $v <= self::MAX_INT32 ? (int) $v : null;
         };
 
-        // Data do cliente; inválida ou mais de 1 dia no futuro vira agora.
+        // Data do cliente; inválida ou mais de 10 min no futuro vira agora (relógio
+        // adiantado na virada do mês jogaria o uso na competência seguinte).
         // Antiga demais (antes do mês anterior ou mais de 35 dias; a fila do
         // cliente descarta com 30) é relógio atrasado na máquina: vira agora e
         // vai para o log como suspeita, para o consumo cair no mês certo.
@@ -608,7 +616,7 @@ class ElaiTokensService
                 $d = new DateTime((string) $u['dataHora'], new DateTimeZone(self::FUSO));
                 $inicioMesAnterior = (clone $agora)->modify('first day of previous month')->setTime(0, 0, 0);
                 $limiteAntigo = $agora->getTimestamp() - 35 * 86400;
-                if ($d->getTimestamp() > $agora->getTimestamp() + 86400) {
+                if ($d->getTimestamp() > $agora->getTimestamp() + 600) {
                     $data = $agora;
                 } elseif ($d < $inicioMesAnterior || $d->getTimestamp() < $limiteAntigo) {
                     error_log(sprintf('[elai] uso %s com data suspeita (%s, relógio da máquina atrasado?): gravado com a data do hub',
@@ -653,9 +661,11 @@ class ElaiTokensService
     {
         $db->beginTransaction();
         try {
+            // Uso de empresa ainda sem registro (ex.: fila de antes do registro):
+            // entra com a IA desligada, como em registrarEmpresa.
             $st = $db->prepare(
-                'INSERT INTO elai_empresa (cnpj, nome, limite_mensal, ultimo_uso_em)
-                 VALUES (:c, :n, :l, now())
+                'INSERT INTO elai_empresa (cnpj, nome, ia_ativa, limite_mensal, ultimo_uso_em)
+                 VALUES (:c, :n, false, :l, now())
                  ON CONFLICT (cnpj) DO UPDATE
                     SET ultimo_uso_em = now(),
                         nome = COALESCE(elai_empresa.nome, EXCLUDED.nome)'
@@ -727,7 +737,7 @@ class ElaiTokensService
 
             $st = $db->prepare(
                 "UPDATE elai_consumo_mes
-                    SET esgotou_em = now()
+                    SET esgotou_em = LEAST(now(), (competencia + INTERVAL '1 month') - INTERVAL '1 second')
                   WHERE cnpj = :c AND competencia = date_trunc('month', CAST(:d AS timestamptz))::date
                     AND esgotou_em IS NULL AND limite IS NOT NULL AND total >= limite"
             );
@@ -745,6 +755,27 @@ class ElaiTokensService
      * Empresa do banco, ou os valores padrão se ela ainda não existe
      * ($padraoSeFaltar = false devolve null nesse caso).
      */
+    /**
+     * Registra a empresa no 1o contato do EL AI: IA DESLIGADA (a EL libera no
+     * HelpDesk) e limite padrão. Já registrada: só completa o nome vazio.
+     */
+    private static function registrarEmpresa(PDO $db, string $cnpj, string $nome): void
+    {
+        $nome = self::corta(trim($nome), 120);
+        $padrao = self::limitePadrao();
+        $st = $db->prepare(
+            'INSERT INTO elai_empresa (cnpj, nome, ia_ativa, limite_mensal)
+             VALUES (:c, :n, false, :l)
+             ON CONFLICT (cnpj) DO UPDATE
+                SET nome = EXCLUDED.nome
+              WHERE (elai_empresa.nome IS NULL OR elai_empresa.nome = \'\') AND EXCLUDED.nome IS NOT NULL'
+        );
+        $st->bindValue(':c', $cnpj);
+        $st->bindValue(':n', $nome !== '' ? $nome : null, $nome !== '' ? PDO::PARAM_STR : PDO::PARAM_NULL);
+        $st->bindValue(':l', $padrao, $padrao === null ? PDO::PARAM_NULL : PDO::PARAM_INT);
+        $st->execute();
+    }
+
     private static function empresa(PDO $db, string $cnpj, bool $padraoSeFaltar = true): ?array
     {
         $st = $db->prepare(
@@ -759,7 +790,7 @@ class ElaiTokensService
                 return null;
             }
             return [
-                'cnpj' => $cnpj, 'nome' => '', 'cliente_id' => null, 'ia_ativa' => true,
+                'cnpj' => $cnpj, 'nome' => '', 'cliente_id' => null, 'ia_ativa' => false,
                 'limite_mensal' => self::limitePadrao(), 'alterado_por' => null, 'alterado_em' => null,
             ];
         }
@@ -842,7 +873,8 @@ class ElaiTokensService
         if ($mes === null || $mes === '') {
             return self::competenciaAtual();
         }
-        if (!preg_match('/^(\d{4})-(\d{2})$/', $mes, $m) || (int) $m[2] < 1 || (int) $m[2] > 12) {
+        if (!preg_match('/^(\d{4})-(\d{2})$/', $mes, $m) || (int) $m[2] < 1 || (int) $m[2] > 12
+            || (int) $m[1] < 2020 || (int) $m[1] > 2100) {
             throw new InvalidArgumentException('Mês inválido (use YYYY-MM)');
         }
         return $mes . '-01';
@@ -861,11 +893,19 @@ class ElaiTokensService
         return $v === true || $v === 't' || $v === 1 || $v === '1' || $v === 'true';
     }
 
-    /** Corta em N caracteres sem quebrar UTF-8. */
+    /**
+     * Corta em N caracteres sem quebrar UTF-8. Tira o NUL (\u0000 no JSON): o
+     * Postgres recusa e o uso voltaria para a fila do cliente para sempre.
+     */
     private static function corta(string $s, int $n): string
     {
+        $s = str_replace("\0", '', $s);
         if (function_exists('mb_substr')) {
             return mb_substr($s, 0, $n, 'UTF-8');
+        }
+        if (function_exists('iconv_substr')) {
+            $c = iconv_substr($s, 0, $n, 'UTF-8');
+            return $c === false ? '' : $c;
         }
         return strlen($s) > $n ? substr($s, 0, $n) : $s;
     }

@@ -1,7 +1,8 @@
 # EL AI - controle de tokens
 
 Saldo **mensal único por empresa** do EL AI (assistente de IA do ERP Administrador).
-A empresa é o **CNPJ do local logado** no Administrador, só dígitos/letras (14 posições).
+A empresa é o **CNPJ do local logado** no Administrador, só dígitos/letras (14 posições), ou o **CPF** (11
+dígitos) quando o local é produtor rural. Local sem documento válido fica com o EL AI desligado no próprio cliente.
 O saldo renova no **dia 1º** (fuso America/Sao_Paulo). Limite `null` = sem limite.
 
 Quem usa:
@@ -12,8 +13,10 @@ Quem usa:
 | HelpDesk (`uCtrlELAITokens.pas`) | `ELAI_ADMIN_TOKEN` | `admin/*` (e as do app) |
 
 Header: `Authorization: Bearer <token>`. Respostas `{"SUCCESS": true, ...}` ou
-`{"SUCCESS": false, "erro": "..."}` (400 dado inválido, 401 token, 404 empresa sem
-registro, 503 banco fora). Datas/hora em `YYYY-MM-DD HH:MM:SS`, horário de Brasília.
+`{"SUCCESS": false, "erro": "..."}`: 400 dado inválido (inclui valor que o Postgres recusa, SQLSTATE 22xxx:
+é do item, a fila do cliente o descarta), 401 token, 404 empresa sem registro (só no detalhe admin; `historico`
+e `meses` de CNPJ sem registro devolvem lista vazia), 503 banco fora (a fila do cliente para e tenta depois),
+500 erro interno. Datas/hora em `YYYY-MM-DD HH:MM:SS`, horário de Brasília.
 
 ## Situações
 
@@ -32,12 +35,14 @@ registro, 503 banco fora). Datas/hora em `YYYY-MM-DD HH:MM:SS`, horário de Bras
 {"SUCCESS":true,"situacao":"alerta","iaAtiva":true,"limite":2000000,"usadoEmpresa":1720000,
  "restante":280000,"percentual":86.0,"mes":"2026-11","renovaEm":"2026-12-01"}
 ```
-Empresa ainda sem registro: devolve a situação padrão (`ia_ativa` true, limite `ELAI_LIMITE_PADRAO`).
+`?nome=` (opcional): nome do local. **Empresa ainda sem registro é registrada aqui com o EL AI desligado**
+(`ia_ativa` false, limite `ELAI_LIMITE_PADRAO`) e recebe `situacao: "desativada"`: aparece no HelpDesk e só usa
+a IA depois que a EL Sistemas liberar lá. Já registrada: só completa o nome se estiver vazio.
 
 ### `POST /public/elai/{cnpj}/uso`
 Um uso (ou lote `{"itens":[...]}`, até 500). Devolve a cota atualizada + `gravados`/`repetidos`.
 O lote é **validado inteiro antes de gravar**: um item inválido devolve 400 (com o número do item) e nada é
-gravado. Erro de banco depois disso é 500; o cliente reenvia e o `uuid` impede somar duas vezes.
+gravado. Banco fora depois disso é 503; o cliente reenvia e o `uuid` impede somar duas vezes.
 ```json
 {"uuid":"6f1c...","funcionario":15,"usuario":"MARIA SOUZA","dataHora":"2026-11-18T09:41:00-03:00",
  "tipo":"conversa","origem":"EL AI completo","pergunta":"Quanto vendi ontem?","resposta":"...",
@@ -48,13 +53,16 @@ gravado. Erro de banco depois disso é 500; o cliente reenvia e o `uuid` impede 
 - `tipo`: `conversa` | `relatorio` | `painel` | `assistente`.
 - Total = entrada + saída + cache leitura + cache escrita (o aquecimento do cache não é enviado).
 - `uuid` repetido é ignorado (a fila do cliente reenvia). O uso conta no mês de `dataHora`.
-- `dataHora` é do relógio da máquina: mais de 1 dia no futuro, de antes do mês anterior ou com mais de 35 dias
-  vira a data do hub (as duas últimas com `error_log` "data suspeita"), para o consumo cair no mês corrente.
-- Cortes: resposta 8 KB, pergunta/SQL 20 mil caracteres. O cliente não manda linhas de dados nem imagens.
+- `dataHora` é do relógio da máquina: mais de **10 minutos** no futuro (relógio adiantado na virada do mês jogaria o
+  uso no mês seguinte), de antes do mês anterior ou com mais de 35 dias vira a data do hub (as duas últimas com
+  `error_log` "data suspeita"), para o consumo cair no mês corrente. `esgotou_em` de um uso atrasado nunca passa
+  do fim do mês dele.
+- Cortes: resposta 8.192 caracteres, pergunta/SQL 20 mil caracteres; o caractere NUL é retirado (o Postgres o
+  recusa). O cliente não manda linhas de dados nem imagens.
 - **Teto:** **5.000.000** tokens por uso (`TETO_TOKENS_USO`), acima do pior relatório legítimo (~3 milhões: 12 voltas
   de ferramenta relendo o cache). Acima disso o uso **não é recusado**: é gravado cortado no teto (proporcional entre
   os 4 campos), com `tipoErro = "teto"`, e o hub loga o valor enviado. Recusar faria o cliente descartar consumo real. `funcionario`, `tempoMs` e `idAssistente` fora da faixa de `integer` viram nulo.
-- A empresa é criada no primeiro uso, com `nomeEmpresa`.
+- Uso de empresa ainda sem registro (raro: o `GET /cota` registra antes) a cria com a IA desligada, com `nomeEmpresa`.
 
 ### `GET /public/elai/{cnpj}/consumo?funcionario=N`
 Cota + `diasRestantes`, `voce {tokens, usos}`, `outros {tokens}`,
@@ -65,13 +73,14 @@ Cota + `diasRestantes`, `voce {tokens, usos}`, `outros {tokens}`,
 
 | Rota | Retorno |
 |---|---|
-| `GET /public/elai/admin/empresas?mes=YYYY-MM` | `limitePadrao` (`ELAI_LIMITE_PADRAO`, o que uma empresa nova recebe no 1º uso) e `empresas [{cnpj, nome, clienteId, iaAtiva, limite, usado, usos, percentual, situacao, ultimoUsoEm, esgotouEm}]` |
+| `GET /public/elai/admin/empresas?mes=YYYY-MM` | `limitePadrao` (`ELAI_LIMITE_PADRAO`, o que uma empresa nova recebe ao ser registrada) e `empresas [{cnpj, nome, clienteId, iaAtiva, limite, usado, usos, percentual, situacao, ultimoUsoEm, esgotouEm}]` |
 | `GET /public/elai/admin/empresas/{cnpj}?mes=` | cabeçalho, `limite/usado/restante/percentual/situacao/renovaEm/esgotouEm`, `porTipo[4]`, `porUsuario[]`, `usuariosNoMes`, `ritmo {mediaDia, dias, acabaEm, mesEncerrado}`, `ultimoUso`, `alteradoPor/alteradoEm` |
 | `GET .../{cnpj}/historico?mes=&funcionario=&tipo=&busca=&pagina=` | `total`, `pagina`, `porPagina` (200), `itens[]` com pergunta, resposta, SQL e tokens detalhados |
 | `GET .../{cnpj}/meses` | `meses [{mes, limite, usado, usos, percentual, esgotouEm}]` (12) |
 | `PUT .../{cnpj}` | corpo `{"limiteMensal": 2000000 \| null, "iaAtiva": true, "clienteId": 1234, "nome": "...", "usuario": "PEDRO"}`; devolve o detalhe |
 
-O `PUT` cria a empresa se ela ainda não usou a IA (permite desligar antes do 1º uso), grava cada
+O `PUT` cria a empresa (desligada, como no 1º acesso; o próprio PUT aplica a chave pedida e registra no log)
+se o EL AI dela ainda não chamou o hub (permite liberar antes do 1º acesso), grava cada
 mudança em `elai_empresa_log` e aplica o limite novo ao mês corrente. `iaAtiva` é obrigatório e precisa ser
 booleano: `null` ou `""` dá 400 (antes desligava a IA).
 
@@ -91,7 +100,10 @@ souber um CNPJ consegue chamar as rotas do app em nome de qualquer empresa. Deci
 - Limite e chave "IA ativa" só mudam com o token admin.
 
 Riscos que continuam (aceitos até existir chave por empresa): registrar uso falso (consumir saldo ou poluir o
-histórico de outra empresa) e ler a situação/percentual da cota de outro CNPJ. A troca para uma chave por empresa
+histórico de outra empresa), ler a situação/percentual da cota de outro CNPJ e **registrar CNPJs inventados**
+(o `GET /cota` registra qualquer documento de 11/14 posições, desligado, com o `?nome=` enviado; o dígito
+verificador não é conferido de propósito: um local com CNPJ digitado errado precisa entrar desligado, e não
+ficar de fora do controle). Lixo assim aparece na lista do HelpDesk como "IA desligada" e não consome nada. A troca para uma chave por empresa
 fica concentrada em `ElaiTokensController::autorizado` e em `uELAI_Tokens.Requisitar`.
 
 ## Banco

@@ -26,7 +26,8 @@ class ElaiTokensController
     public function cota(string $cnpj): void
     {
         $this->executar(false, $cnpj, function (string $cnpj) {
-            return ElaiTokensService::cota($cnpj);
+            // ?nome= (opcional): nome do local, gravado quando a empresa é registrada.
+            return ElaiTokensService::cota($cnpj, (string) self::q('nome'));
         });
     }
 
@@ -44,11 +45,11 @@ class ElaiTokensController
     public function consumo(string $cnpj): void
     {
         $this->executar(false, $cnpj, function (string $cnpj) {
-            $func = $_GET['funcionario'] ?? '';
-            if (!is_numeric($func)) {
+            $func = self::inteiro(self::q('funcionario'));
+            if ($func === null) {
                 throw new InvalidArgumentException('Informe ?funcionario=N');
             }
-            return ElaiTokensService::consumoUsuario($cnpj, (int) $func);
+            return ElaiTokensService::consumoUsuario($cnpj, $func);
         });
     }
 
@@ -57,14 +58,14 @@ class ElaiTokensController
     public function adminEmpresas(): void
     {
         $this->executar(true, null, function () {
-            return ElaiTokensService::listarEmpresas($_GET['mes'] ?? null);
+            return ElaiTokensService::listarEmpresas(self::q('mes'));
         });
     }
 
     public function adminDetalhe(string $cnpj): void
     {
         $this->executar(true, $cnpj, function (string $cnpj) {
-            $det = ElaiTokensService::detalheEmpresa($cnpj, $_GET['mes'] ?? null);
+            $det = ElaiTokensService::detalheEmpresa($cnpj, self::q('mes'));
             if ($det === null) {
                 return ['__status' => 404, 'erro' => 'Empresa sem registro no EL AI'];
             }
@@ -75,14 +76,13 @@ class ElaiTokensController
     public function adminHistorico(string $cnpj): void
     {
         $this->executar(true, $cnpj, function (string $cnpj) {
-            $func = $_GET['funcionario'] ?? '';
             return ElaiTokensService::historico(
                 $cnpj,
-                $_GET['mes'] ?? null,
-                is_numeric($func) ? (int) $func : null,
-                $_GET['tipo'] ?? null,
-                $_GET['busca'] ?? null,
-                (int) ($_GET['pagina'] ?? 1)
+                self::q('mes'),
+                self::inteiro(self::q('funcionario')),
+                self::q('tipo'),
+                self::q('busca'),
+                self::inteiro(self::q('pagina')) ?? 1
             );
         });
     }
@@ -107,6 +107,23 @@ class ElaiTokensController
 
     /* ---------------- Infra ---------------- */
 
+    /** Parâmetro de query como string (?x[]=... vira null, não TypeError). */
+    private static function q(string $nome): ?string
+    {
+        $v = $_GET[$nome] ?? null;
+        return is_string($v) ? $v : null;
+    }
+
+    /** Inteiro de 0 a 2147483647 (coluna integer); fora disso ou vazio, null. */
+    private static function inteiro(?string $v): ?int
+    {
+        if ($v === null || !preg_match('/^\d{1,10}$/', trim($v))) {
+            return null;
+        }
+        $n = (int) trim($v);
+        return $n <= 2147483647 ? $n : null;
+    }
+
     /**
      * Autentica, valida o CNPJ e roda a ação. Resposta {"SUCCESS":true,...}
      * ou {"SUCCESS":false,"erro":...}.
@@ -119,8 +136,9 @@ class ElaiTokensController
         }
         if ($cnpj !== null) {
             $cnpj = strtoupper($cnpj);
-            if (!preg_match('/^[0-9A-Z]{14}$/', $cnpj)) {
-                self::falha('CNPJ inválido (14 dígitos ou letras, sem pontuação)', 400);
+            // CNPJ (14, alfanumérico) ou CPF (11, produtor rural cadastrado como local).
+            if (!preg_match('/^([0-9]{11}|[0-9A-Z]{14})$/', $cnpj)) {
+                self::falha('CNPJ/CPF inválido (CNPJ com 14 dígitos ou letras, CPF com 11 dígitos, sem pontuação)', 400);
                 return;
             }
         }
@@ -133,6 +151,13 @@ class ElaiTokensController
         } catch (\PDOException $e) {
             // Detalhe do banco só no log: a rota é pública.
             error_log('[elai-tokens] ' . $e->getMessage());
+            // SQLSTATE 22xxx = dado recusado pelo banco (valor fora da faixa, byte
+            // inválido...): é do item, não do hub. 400 tira o item da fila do
+            // cliente; 503 pararia a fila inteira para sempre por um uso ruim.
+            if (strncmp((string) $e->getCode(), '22', 2) === 0) {
+                self::falha('Dado recusado pelo banco do EL AI', 400);
+                return;
+            }
             self::falha('Banco do EL AI indisponível no momento', 503);
             return;
         } catch (\Throwable $e) {
